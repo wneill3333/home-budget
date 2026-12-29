@@ -108,3 +108,47 @@ alter table accounts add column opening_balance numeric(12,2), add column openin
 -- an AFTER INSERT statement trigger on transactions), resolve_dup(id, is_double).
 -- View: account_book_balance (opening +/- every row that isn't a confirmed double).
 -- bucket_status and dashboard exclude dup_status='confirmed'.
+
+-- ===== Taxes page (added 2026-12-29) =====
+-- Labels live in their own tables, so budget categories and amounts are never changed by them.
+create table tax_category_labels (
+  subcategory_id int primary key references subcategories(id) on delete cascade,
+  label text not null check (label in ('ss','pension','interest','other_income','rent','tenant_utilities','deposit','rental_direct','rental_shared','repair_sort','charity','medical','not_taxable','ignore')));
+create table tax_transaction_labels (            -- overrides the category's label for one transaction
+  transaction_id int primary key references transactions(id) on delete cascade,
+  label text not null check (label in ('ss','pension','interest','other_income','rent','tenant_utilities','deposit','rental_direct','rental_shared','repair_sort','charity','medical','not_taxable','ignore')),
+  updated_at timestamptz default now());
+create table tax_settings (year int primary key, data jsonb not null default '{}'::jsonb, updated_at timestamptz default now());
+
+alter table tax_category_labels enable row level security;
+alter table tax_transaction_labels enable row level security;
+alter table tax_settings enable row level security;
+create policy "auth_all_tax_category_labels" on tax_category_labels for all to authenticated using (true) with check (true);
+create policy "auth_all_tax_transaction_labels" on tax_transaction_labels for all to authenticated using (true) with check (true);
+create policy "auth_all_tax_settings" on tax_settings for all to authenticated using (true) with check (true);
+revoke all on tax_category_labels, tax_transaction_labels, tax_settings from anon;
+grant select, insert, update, delete on tax_category_labels, tax_transaction_labels, tax_settings to authenticated;
+
+-- One row per transaction (or per split line) that matters for tax, plus money received that nobody has labelled.
+create view tax_lines with (security_invoker = true) as
+ with lines as (
+  select t.id::text as line_key, t.id as transaction_id, t.subcategory_id, t.amount from transactions t
+   where not exists (select 1 from transaction_splits s where s.transaction_id=t.id)
+  union all
+  select s.transaction_id||'-'||s.id, s.transaction_id, s.subcategory_id, s.amount from transaction_splits s),
+ r as (
+  select l.line_key, l.transaction_id, extract(year from t.trans_date)::int as year, t.trans_date, a.name as account,
+   t.description, t.notes, l.amount, sc.name as subcategory, coalesce(tl.label, cl.label) as label, (tl.label is not null) as by_hand,
+   (coalesce(tl.label, cl.label) is null and a.type in ('bank','savings') and l.amount < 0
+     and case when t.is_transfer then t.matched_id is null and t.description ~* 'zelle|venmo'
+              else l.subcategory_id is null or coalesce(c.is_income,false) end) as needs_review,
+   t.is_transfer
+  from lines l join transactions t on t.id=l.transaction_id join accounts a on a.id=t.account_id
+   left join subcategories sc on sc.id=l.subcategory_id left join categories c on c.id=sc.category_id
+   left join tax_category_labels cl on cl.subcategory_id=l.subcategory_id
+   left join tax_transaction_labels tl on tl.transaction_id=t.id
+  where t.dup_status is distinct from 'confirmed')
+ select line_key, transaction_id, year, trans_date, account, description, notes, amount, subcategory, label, by_hand, needs_review
+ from r where needs_review or by_hand or (label is not null and label <> 'ignore' and not is_transfer);
+revoke all on tax_lines from anon;
+grant select on tax_lines to authenticated;
