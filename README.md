@@ -17,6 +17,8 @@ served by GitHub Pages, backed by a Supabase Postgres database with row-level se
 - **Reports** — category × month and person × month matrices
 - **Reconcile** — per account (checking, savings, each card): enter each statement's closing date and ending balance, tick the items on it, and the difference must reach $0.00 before the month is locked. Shows the running book balance vs the bank, suspected doubles (confirm or clear; rows are never deleted), and transfers whose other side is missing
 
+- **Taxes** — running federal and California estimate for the year as a low-to-high range, next estimated-payment date, rental sheet, and a printable list of totals for TurboTax. Tax labels sit on categories (`tax_category_labels`) or single transactions (`tax_transaction_labels`) and never change the budget. Tax rates are in `TAX_RATES` in `index.html`; add each new year when the IRS and FTB publish it
+
 ## Concepts
 - `transactions.amount`: positive = expense, negative = credit/income (display flips sign)
 - `is_transfer = true` excludes a row from bucket math (credit-card payments, internal transfers)

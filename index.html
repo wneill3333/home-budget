@@ -44,6 +44,7 @@ button.btn.sec{background:#e8eef4;color:var(--acc)}
 .hide{display:none}
 .piecat{cursor:pointer;border-radius:4px}.piecat:hover{background:#eef3f8}
 @media(max-width:640px){.desc{max-width:150px}td,th{padding:6px 4px}}
+@media print{body.taxprint header,body.taxprint nav,body.taxprint .noprint{display:none!important}}
 </style>
 </head>
 <body>
@@ -65,6 +66,7 @@ button.btn.sec{background:#e8eef4;color:var(--acc)}
 <button id="t-bk" onclick="show('bk')">Buckets</button>
 <button id="t-rp" onclick="show('rp')">Reports</button>
 <button id="t-rc" onclick="show('rc')">Reconcile</button>
+<button id="t-tax" onclick="show('tax')">Taxes</button>
 </nav>
 <main>
 <div id="v-dash"></div>
@@ -72,6 +74,7 @@ button.btn.sec{background:#e8eef4;color:var(--acc)}
 <div id="v-bk" class="hide"></div>
 <div id="v-rp" class="hide"></div>
 <div id="v-rc" class="hide"></div>
+<div id="v-tax" class="hide"></div>
 </main>
 </div>
 
@@ -79,7 +82,7 @@ button.btn.sec{background:#e8eef4;color:var(--acc)}
 const URL_='https://tiihzphmvlzvrxdigxan.supabase.co';
 const KEY='sb_publishable_uqOSBOvfOo34jFQtI32spg_fItw9lRx';
 const sb=supabase.createClient(URL_,KEY);
-const APP_VERSION='2026.11.23-1';
+const APP_VERSION='2026.12.29-1';
 (function(){const v=document.getElementById('ver');if(v)v.textContent='v'+APP_VERSION;})();
 (async function checkForUpdate(){
  try{
@@ -125,8 +128,8 @@ async function boot(){ if(booted)return; booted=true;
  show('dash'); }
 
 function show(v){ curView=v;
- ['dash','tx','bk','rp','rc'].forEach(x=>{$('v-'+x).classList.toggle('hide',x!==v);$('t-'+x).classList.toggle('on',x===v);});
- ({dash:renderDash,tx:renderTx,bk:renderBk,rp:renderRp,rc:renderRc})[v](); }
+ ['dash','tx','bk','rp','rc','tax'].forEach(x=>{$('v-'+x).classList.toggle('hide',x!==v);$('t-'+x).classList.toggle('on',x===v);});
+ ({dash:renderDash,tx:renderTx,bk:renderBk,rp:renderRp,rc:renderRc,tax:renderTax})[v](); }
 
 /* ---------- DASHBOARD ---------- */
 async function renderDash(){
@@ -1142,6 +1145,150 @@ async function rcDelStmt(){
  if(!confirm('Delete this statement? Its ticks are cleared; no transactions are removed.'))return;
  const {error}=await sb.from('statements').delete().eq('id',RC.stmt);
  if(error)return alert(error.message); RC.stmt=null; renderRc(); }
+
+/* ---------- TAXES (labels + settings + running estimate) ---------- */
+const TAX_LABELS=[['ss','Social Security'],['pension','Pension or annuity'],['interest','Interest'],['other_income','Other taxable income'],['rent','Rent received'],['tenant_utilities','Utilities paid by tenant'],['deposit','Security deposit (not income)'],['rental_direct','Rental cost: apartment only'],['rental_shared','Rental cost: whole home, shared'],['repair_sort','House repairs still to sort'],['charity','Charity'],['medical','Medical'],['not_taxable','Money in, not taxable'],['ignore','Not tax related']];
+const taxLabelName=k=>(TAX_LABELS.find(l=>l[0]===k)||[k,k])[1];
+// Published figures by tax year. Add a year here when the IRS and FTB publish it; until then the newest year is used and the page says so.
+// Federal: IRS Form 1040-ES (2026), draft Form 8962 instructions (2026). California: FTB 540-ES (2026), which uses the 2025 rate schedules.
+const TAX_RATES={2026:{
+ fedStd:{single:16100,mfj:32200,mfs:16100}, fedAge:{single:2050,mfj:1650,mfs:1650}, senior:6000, seniorStart:{single:75000,mfj:150000}, seniorRate:.06,
+ fed:{single:[[0,.10],[12400,.12],[50400,.22],[105700,.24],[201775,.32],[256225,.35],[640600,.37]],mfj:[[0,.10],[24800,.12],[100800,.22],[211400,.24],[403550,.32],[512450,.35],[768700,.37]],mfs:[[0,.10],[12400,.12],[50400,.22],[105700,.24],[201775,.32],[256225,.35],[384350,.37]]},
+ charity:{single:1000,mfj:2000,mfs:1000}, ssBase:{single:[25000,34000],mfj:[32000,44000],mfs:[0,0]},
+ caStd:{single:5706,mfj:11412,mfs:5706}, caCredit:153,
+ ca:{single:[[0,.01],[11079,.02],[26264,.04],[41452,.06],[57542,.08],[72724,.093],[371479,.103],[445771,.113],[742953,.123]],mfj:[[0,.01],[22158,.02],[52528,.04],[82904,.06],[115084,.08],[145448,.093],[742958,.103],[891542,.113],[1485906,.123]]},
+ fpl:{single:15650,mfj:21150}}};
+function taxBrackets(x,b){ let t=0; for(let i=0;i<b.length;i++){ const top=i+1<b.length?b[i+1][0]:Infinity; if(x>b[i][0])t+=(Math.min(x,top)-b[i][0])*b[i][1]; } return t; }
+function taxableSS(other,ss,[b,t]){ const p=other+ss/2; if(p<=b)return 0;
+ if(p<=t)return Math.min(.5*(p-b),.5*ss);
+ return Math.min(.85*ss,.85*(p-t)+Math.min(.5*(t-b),.5*ss)); }
+function ptcShare(pct){ if(pct<1.33)return .021; const k=[[1.33,.0314],[1.5,.0419],[2,.066],[2.5,.0844],[3,.0996]];
+ for(let i=0;i<k.length-1;i++)if(pct<k[i+1][0])return k[i][1]+(k[i+1][1]-k[i][1])*(pct-k[i][0])/(k[i+1][0]-k[i][0]); return .0996; }
+// Pure calculation: rows from tax_lines, saved settings, rates, and the date the books run to.
+function taxCalc(lines,s,R,year,asof){
+ const n=k=>{const v=parseFloat(s[k]);return isNaN(v)?0:v;}, has=k=>s[k]!==undefined&&s[k]!==null&&s[k]!=='';
+ const st=['single','mfj','mfs'].includes(s.status)?s.status:'mfj';
+ const ay=+asof.slice(0,4), am=+asof.slice(5,7), ad=+asof.slice(8,10);
+ const asofM=ay>year?12:ay<year?0:(ad<=5?am-1:am);
+ const by=k=>lines.filter(l=>l.label===k);
+ const sumIn=k=>-by(k).reduce((t,l)=>t+ +l.amount,0);
+ const income=['ss','pension','interest','other_income','rent','tenant_utilities'];
+ // a purchase filed under Social Security or a pension is a mis-filed row, not negative income
+ const odd=lines.filter(l=>(l.label==='ss'||l.label==='pension')&&+l.amount>0); const oddKeys=new Set(odd.map(l=>l.line_key));
+ // expected rest of year: each payer's latest deposit, for every month after the latest one the books cover
+ function project(k){ const g={}; by(k).filter(l=>+l.amount<0).forEach(l=>{const p=(k==='rent')?'rent':l.description.toLowerCase(); (g[p]=g[p]||[]).push(l);});
+  let amt=0,cnt=0; Object.values(g).forEach(a=>{ a.sort((x,y)=>x.trans_date<y.trans_date?-1:1); const last=a[a.length-1], lm=+last.trans_date.slice(5,7);
+   if(lm<asofM-2)return; const m=12-Math.max(lm,asofM); amt+= -last.amount*m; cnt+=m; });
+  return {amt,cnt}; }
+ const toDate={},rest={}; income.forEach(k=>{ toDate[k]=sumIn(k)+odd.filter(l=>l.label===k).reduce((t,l)=>t+ +l.amount,0); rest[k]=['ss','pension','interest','rent'].includes(k)?project(k):{amt:0,cnt:0}; });
+ if(n('ss_gross')>0){ toDate.ss=n('ss_gross')*by('ss').filter(l=>+l.amount<0).length; rest.ss.amt=n('ss_gross')*rest.ss.cnt; }
+ const inc={}; income.forEach(k=>inc[k]=toDate[k]+rest[k].amt);
+ // rental
+ const direct=by('rental_direct').reduce((t,l)=>t+ +l.amount,0), shared=by('rental_shared').reduce((t,l)=>t+ +l.amount,0), toSort=by('repair_sort').reduce((t,l)=>t+ +l.amount,0);
+ let months=0; const share=Math.min(100,Math.max(0,n('rental_share')))/100;
+ if(has('rental_start')){ const a=String(s.rental_start), e=has('rental_end')?String(s.rental_end):year+'-12'; const f=a.slice(0,4)<String(year)?1:a.slice(0,4)>String(year)?13:+a.slice(5,7), t=e.slice(0,4)>String(year)?12:e.slice(0,4)<String(year)?0:+e.slice(5,7); months=Math.max(0,t-f+1); }
+ const sharedYear=asofM>0?shared/asofM*12:shared;
+ const sharedPart=sharedYear*share*months/12, depr=n('depreciation');
+ const rentIn=inc.rent+inc.tenant_utilities, rentalNet=Math.max(-25000,rentIn-direct-sharedPart-depr);
+ const review=lines.filter(l=>l.needs_review), reviewAmt=-review.reduce((t,l)=>t+ +l.amount,0), charity=by('charity').reduce((t,l)=>t+ +l.amount,0);
+ const yearSeniors=Math.min(st==='mfj'?2:1,Math.max(0,Math.round(n('seniors'))));
+ function scenario(extra,ptcGuess){
+  const other=inc.pension+inc.interest+inc.other_income+rentalNet+extra;
+  const tss=taxableSS(other,inc.ss,R.ssBase[st]), agi=other+tss;
+  let sen=0; if(st!=='mfs')sen=yearSeniors*Math.max(0,R.senior-R.seniorRate*Math.max(0,agi-R.seniorStart[st]));
+  const ded=R.fedStd[st]+yearSeniors*R.fedAge[st]+sen+Math.min(Math.max(0,charity),R.charity[st]);
+  const fed=taxBrackets(Math.max(0,agi-ded),R.fed[st]);
+  const caS=st==='mfj'?'mfj':'single';
+  const ca=Math.max(0,taxBrackets(Math.max(0,agi-tss-R.caStd[st]),R.ca[caS])-R.caCredit*((st==='mfj'?2:1)+yearSeniors));
+  const magi=agi+inc.ss-tss; let ptc=ptcGuess;
+  if(has('ptc_adv')){ const pct=magi/R.fpl[st==='mfj'?'mfj':'single']; const mo=Math.min(12,n('ptc_months')||12);
+   const credit=(pct>4||st==='mfs')?0:Math.max(0,Math.min(n('ptc_prem'),n('ptc_bench')-magi*ptcShare(pct)*mo/12)); ptc=n('ptc_adv')-credit; }
+  const total=fed+ca+ptc, paid=n('fed_wh')+n('ca_wh')+n('fed_paid')+n('ca_paid');
+  return {other,tss,agi,ded,fed,ca,ptc,magi,total,paid,due:total-paid}; }
+ const low=scenario(0,n('ptc_low')), high=scenario(Math.max(0,reviewAmt),n('ptc_high'));
+ // next estimated payment
+ const dates=[[year+'-04-15',.25,.3],[year+'-06-15',.5,.7],[year+'-09-15',.75,.7],[(year+1)+'-01-15',1,1]];
+ const next=dates.find(d=>d[0]>=(s._today||asof))||null;
+ function need(tax,wh,paid,last,limit,frac){ if(tax-wh<limit)return 0; const req=last===null?.9*tax:Math.min(.9*tax,last); if(wh>=req)return 0; return Math.max(0,(req-wh)*frac-paid); }
+ const pay=next?{date:next[0],
+  fed:[low,high].map(x=>need(x.fed+x.ptc,n('fed_wh'),n('fed_paid'),has('last_fed')?n('last_fed'):null,1000,next[1])),
+  ca:[low,high].map(x=>need(x.ca,n('ca_wh'),n('ca_paid'),has('last_ca')?n('last_ca'):null,st==='mfs'?250:500,next[2]))}:null;
+ return {st,asofM,inc,toDate,rest,rentIn,direct,shared,sharedYear,sharedPart,depr,rentalNet,months,share,toSort,review,reviewAmt,charity,odd,low,high,pay,seniors:yearSeniors}; }
+
+let TX={year:null};
+async function taxFetch(year){ let out=[],from=0; for(;;){ const {data,error}=await sb.from('tax_lines').select('*').eq('year',year).order('trans_date').order('line_key').range(from,from+999); if(error)throw error; out=out.concat(data||[]); if(!data||data.length<1000)return out; from+=1000; } }
+const taxLocalISO=()=>{const d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');};
+async function renderTax(){
+ const el=$('v-tax'), today=taxLocalISO(), cy=+today.slice(0,4);
+ if(!TX.year)TX.year=today.slice(5)<='04-15'&&cy>2026?cy-1:cy;
+ if(!el.innerHTML)el.innerHTML='<p class="muted">Loading…</p>';
+ const y=TX.year; let lines,ts,cl,sv;
+ try{ [lines,ts,cl,sv]=await Promise.all([taxFetch(y),sb.from('tax_settings').select('*').in('year',[y,y-1]),sb.from('tax_category_labels').select('*'),sb.from('settings').select('*').eq('key','balance_asof')]);
+  const bad=[ts,cl,sv].find(r=>r.error); if(bad)throw bad.error;
+ }catch(e){ el.innerHTML=`<p class="neg">Could not load the tax page: ${esc(e.message)}</p>`; return; }
+ if(TX.year!==y)return;
+ const mine=(ts.data||[]).find(r=>r.year===y), prev=(ts.data||[]).find(r=>r.year===y-1);
+ let s=mine?{...mine.data}:{}; const carried=!mine&&!!prev;
+ if(carried)['status','seniors','ss_gross','rental_share','rental_start','rental_end','depreciation'].forEach(k=>{if(prev.data[k]!==undefined)s[k]=prev.data[k];});
+ const asof=(sv.data||[])[0]?.value||today, ry=TAX_RATES[y]?y:Math.max(...Object.keys(TAX_RATES).map(Number)), R=TAX_RATES[ry];
+ const c=taxCalc(lines,{...s,_today:today},R,y,asof);
+ Object.assign(TX,{lines,s,cl:cl.data||[],calc:c,asof});
+ const m=v=>'$'+fmt(Math.round(v)).replace('.00',''), rg=(a,b)=>Math.round(a)===Math.round(b)?m(a):m(a)+' to '+m(b);
+ const lo=c.low,hi=c.high, notes=[];
+ if(ry!==y)notes.push(`${y} tax rates are not in the app yet, so this uses ${ry} rates.`);
+ if(carried)notes.push(`No settings are saved for ${y}. These come from ${y-1}; check them and press Save.`);
+ if(!s.status)notes.push('Filing status is not set, so this assumes married filing jointly.');
+ if(c.review.length)notes.push(`${c.review.length} deposit${c.review.length>1?'s have':' has'} no tax label ($${fmt(c.reviewAmt)}). The high figure treats all of it as taxable.`);
+ if(c.odd.length)notes.push(`${c.odd.length} purchase${c.odd.length>1?'s are':' is'} filed under an income category and left out here: ${c.odd.map(l=>esc(l.description)+' $'+fmt(l.amount)+' ('+esc(l.subcategory)+')').join('; ')}.`);
+ if(c.rentIn>0&&(!c.share||!c.months))notes.push("The apartment's share and first rental month are not both set, so shared home costs are not deducted yet.");
+ if(c.toSort>0)notes.push(`$${fmt(c.toSort)} of house repairs still needs sorting. None of it is deducted yet.`);
+ let payTxt='No more payment dates for this tax year.';
+ if(c.pay){ const f=c.pay.fed,a=c.pay.ca, d=new Date(c.pay.date+'T12:00:00').toLocaleDateString('en-US',{month:'long',day:'numeric',year:'numeric'});
+  payTxt=`<b>${d}</b>: `+(f[1]<1&&a[1]<1?'no estimated payment appears necessary.':`federal ${rg(f[0],f[1])}, California ${rg(a[0],a[1])}.`+(s.last_fed===undefined||s.last_fed===''?" Enter last year's total tax below. If it was $0, no federal payment was required.":'')+(f[1]>=1&&c.pay.date.slice(5)==='01-15'?' The January federal payment can be skipped if the return is filed and paid in full by the end of January.':'')); }
+ const opt=(sel,blank)=>(blank?`<option value="">${blank}</option>`:'')+TAX_LABELS.map(l=>`<option value="${l[0]}" ${sel===l[0]?'selected':''}>${l[1]}</option>`).join('');
+ const row=(l,choices)=>`<tr><td style="white-space:nowrap">${l.trans_date}</td><td><div class="desc" title="${esc(l.description)}">${esc(l.description)}</div>${l.notes?`<div class="muted">${esc(l.notes)}</div>`:''}</td><td class="num">$${fmt(-l.amount)}</td><td><select aria-label="Tax label" onchange="taxLabelTx(${+l.transaction_id},this.value)">${choices}</select></td></tr>`;
+ const tbl=r=>`<div style="overflow-x:auto"><table><tr><th>Date</th><th>Description</th><th class="num">Amount</th><th>Tax label</th></tr>${r}</table></div>`;
+ const inp=(k,lab,help,type,step)=>`<label style="display:block"><span class="muted">${lab}</span><input id="tx_${k}" type="${type||'number'}" ${type?'':`step="${step||'0.01'}" min="0"`} value="${esc(String(s[k]??''))}" style="width:100%">${help?`<span class="muted" style="font-size:12px">${help}</span>`:''}</label>`;
+ const line=(a,b,x)=>`<tr${x?' style="font-weight:700"':''}><td>${a}</td><td class="num">${b}</td></tr>`;
+ const years=[];for(let i=cy;i>=2026;i--)years.push(i);
+ const review=c.review, sort=lines.filter(l=>l.label==='repair_sort'), hand=lines.filter(l=>l.by_hand);
+ const open=id=>TX.open&&TX.open.has(id)?'open':''; const det=(id,title,body)=>`<details class="card noprint" ${open(id)} ontoggle="taxToggle('${id}',this.open)"><summary style="cursor:pointer;font-weight:700">${title}</summary><div style="margin-top:10px">${body}</div></details>`;
+ el.innerHTML=`
+ <div class="flt noprint"><select aria-label="Tax year" onchange="TX.year=+this.value;renderTax()">${years.map(v=>`<option ${v===y?'selected':''}>${v}</option>`).join('')}</select><button class="btn sec" onclick="taxPrint()">Print TurboTax summary</button></div>
+ <div class="card noprint"><div class="muted">Estimated ${y} tax still to pay</div><div class="big">${rg(Math.max(0,lo.due),Math.max(0,hi.due))}</div>
+  <p class="muted" style="margin:4px 0 10px">Covers all of ${y}, with books through ${esc(asof)}. Setting aside ${m(Math.max(0,hi.due))} covers the high figure.</p>
+  <table>${line('Federal income tax',rg(lo.fed,hi.fed))}${line('California income tax',rg(lo.ca,hi.ca))}${line('Covered California repayment (credit if negative)',rg(lo.ptc,hi.ptc))}${line('Already withheld or paid',m(lo.paid))}</table>
+  <p style="margin-top:10px">${payTxt}</p></div>
+ ${notes.length?`<div class="warn noprint"><ul style="padding-left:18px">${notes.map(t=>`<li>${t}</li>`).join('')}</ul></div>`:''}
+ <div class="card noprint"><h3 style="margin-bottom:8px">How the estimate is built</h3><div style="overflow-x:auto"><table><tr><th></th><th class="num">So far</th><th class="num">Expected</th><th class="num">Year</th></tr>
+  ${[['ss','Social Security, before Medicare'],['pension','Pensions and annuity'],['interest','Interest'],['other_income','Other taxable income'],['rent','Rent received'],['tenant_utilities','Utilities paid by tenant']].map(([k,t])=>`<tr><td>${t}</td><td class="num">$${fmt(c.toDate[k])}</td><td class="num">$${fmt(c.rest[k].amt)}</td><td class="num">$${fmt(c.inc[k])}</td></tr>`).join('')}</table></div>
+  <table style="margin-top:10px"><tr><th></th><th class="num">Low to high</th></tr>${line('Rental profit after costs',m(c.rentalNet))}${line('Taxable part of Social Security',rg(lo.tss,hi.tss))}${line('Adjusted gross income',rg(lo.agi,hi.agi))}${line('Deductions',rg(hi.ded,lo.ded))}${line('Income used for Covered California',rg(lo.magi,hi.magi))}</table>
+  <p class="muted" style="margin-top:8px">This is an estimate, not a tax return. Bank deposits show pensions after withholding, so the 1099-R forms may show more income and some tax already paid.</p></div>
+ ${det('review',`Money received that needs a label (${review.length})`,review.length?tbl(review.map(l=>row(l,opt('','Choose…'))).join('')):'<p class="muted">Nothing to label.</p>')}
+ ${det('rental','Rental',`<table>${line('Rent and tenant utilities, full year','$'+fmt(c.rentIn))}${line('Apartment-only costs','$'+fmt(c.direct))}${line(`Shared home costs, full year ($${fmt(c.sharedYear)}) × ${Math.round(c.share*1000)/10}% × ${c.months} of 12 months`,'$'+fmt(c.sharedPart))}${line('Depreciation','$'+fmt(c.depr))}${line('Rental profit','$'+fmt(c.rentalNet),1)}</table><p class="muted" style="margin:8px 0">Large improvements are normally spread over several years in TurboTax instead of deducted at once.</p><h3 style="margin:12px 0 6px">House repairs to sort (${sort.length})</h3>${sort.length?tbl(sort.map(l=>row(l,opt('repair_sort'))).join('')):'<p class="muted">All sorted.</p>'}`)}
+ ${det('settings','Settings',`<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">
+  <label style="display:block"><span class="muted">Filing status</span><select id="tx_status" style="width:100%">${[['mfj','Married filing jointly'],['single','Single'],['mfs','Married filing separately']].map(o=>`<option value="${o[0]}" ${c.st===o[0]?'selected':''}>${o[1]}</option>`).join('')}</select></label>
+  ${inp('seniors','People on the return 65 or older','','',1)}${inp('ss_gross','Monthly Social Security before Medicare','Leave blank to use the deposits')}
+  ${inp('fed_wh','Federal tax withheld this year','From Forms 1099-R and SSA-1099')}${inp('ca_wh','California tax withheld this year')}
+  ${inp('fed_paid','Federal estimated payments made')}${inp('ca_paid','California estimated payments made')}
+  ${inp('last_fed',`${y-1} federal total tax`,'Form 1040, line 24')}${inp('last_ca',`${y-1} California total tax`,'Form 540, line 64')}
+  ${inp('rental_share',"Apartment's share of the home, %",'By square feet or rooms')}${inp('rental_start','First month rented or ready to rent','','month')}${inp('rental_end','Last rental month, if it ended','','month')}${inp('depreciation','Rental depreciation for the year','From TurboTax')}
+  ${inp('ptc_low','Covered California repayment, low guess')}${inp('ptc_high','Covered California repayment, high guess')}</div>
+  <h3 style="margin:14px 0 4px">Form 1095-A</h3><p class="muted" style="margin-bottom:8px">Once entered, these yearly totals replace the two guesses above.</p><div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">${inp('ptc_prem','Column A total, premiums')}${inp('ptc_bench','Column B total, benchmark plan')}${inp('ptc_adv','Column C total, advance credit')}${inp('ptc_months','Months covered','','',1)}</div>
+  <button class="btn" style="margin-top:12px" onclick="taxSave()">Save</button>`)}
+ ${det('cats','Tax label for each category',`<p class="muted" style="margin-bottom:8px">A label applies to every transaction in the category. It never changes the budget itself.</p><div style="overflow-x:auto"><table><tr><th>Category</th><th>Subcategory</th><th>Tax label</th></tr>${[...subs].sort((a,b)=>(a.categories?.name||'').localeCompare(b.categories?.name||'')||a.name.localeCompare(b.name)).map(x=>`<tr><td>${esc(x.categories?.name)}</td><td>${esc(x.name)}</td><td><select aria-label="Tax label" onchange="taxLabelCat(${+x.id},this.value)">${opt((TX.cl.find(r=>r.subcategory_id===x.id)||{}).label,'None')}</select></td></tr>`).join('')}</table></div>`)}
+ ${det('hand',`Transactions labelled one by one (${hand.length})`,hand.length?tbl(hand.map(l=>row(l,opt(l.label,"Use the category's label"))).join('')):'<p class="muted">None yet.</p>')}
+ <div class="card" id="taxSummary"><h3>${y} totals for TurboTax</h3><p class="muted" style="margin:4px 0 10px">From the budget, through ${esc(asof)}. Where a tax form shows a different amount, use the form.</p><div style="overflow-x:auto"><table><tr><th>TurboTax section</th><th class="num">Budget total</th><th>Use this form</th></tr>
+  ${[['Social Security (after Medicare premiums)',-lines.filter(l=>l.label==='ss'&&+l.amount<0).reduce((t,l)=>t+ +l.amount,0),'SSA-1099, box 5'],['Pensions and annuity (after withholding)',c.toDate.pension,'1099-R from each payer'],['Interest',c.toDate.interest,'1099-INT'],['Other taxable income',c.toDate.other_income,'Your records'],['Rental: rent received',c.toDate.rent+c.toDate.tenant_utilities,'Includes utilities paid by tenant'],['Rental: apartment-only costs',c.direct,'Receipts'],['Rental: shared home costs, before splitting',c.shared,`Enter only the apartment's share`],['Charity',c.charity,'Receipts; letter for each gift of $250 or more'],['Medical',lines.filter(l=>l.label==='medical').reduce((t,l)=>t+ +l.amount,0),'Only useful if you itemize'],['Security deposits held, not income',-lines.filter(l=>l.label==='deposit').reduce((t,l)=>t+ +l.amount,0),'Do not enter as income'],['Received, still without a label',c.reviewAmt,'Label these first']].map(r=>`<tr><td>${r[0]}</td><td class="num">$${fmt(r[1])}</td><td class="muted">${r[2]}</td></tr>`).join('')}</table></div></div>`;
+}
+function taxToggle(id,on){ TX.open=TX.open||new Set(); on?TX.open.add(id):TX.open.delete(id); }
+function taxPrint(){ document.body.classList.add('taxprint'); window.print(); document.body.classList.remove('taxprint'); }
+async function taxLabelTx(id,label){ const q=sb.from('tax_transaction_labels'); const {error}=label?await q.upsert({transaction_id:id,label,updated_at:new Date().toISOString()}):await q.delete().eq('transaction_id',id); if(error)alert(error.message); renderTax(); }
+async function taxLabelCat(id,label){ const q=sb.from('tax_category_labels'); const {error}=label?await q.upsert({subcategory_id:id,label}):await q.delete().eq('subcategory_id',id); if(error)alert(error.message); renderTax(); }
+async function taxSave(){ const d={...TX.s,status:$('tx_status').value};
+ for(const k of ['seniors','ss_gross','fed_wh','ca_wh','fed_paid','ca_paid','last_fed','last_ca','rental_share','depreciation','ptc_low','ptc_high','ptc_prem','ptc_bench','ptc_adv','ptc_months']){ const v=$('tx_'+k).value; if(v==='')delete d[k]; else d[k]=+v; }
+ for(const k of ['rental_start','rental_end']){ const v=$('tx_'+k).value; if(v)d[k]=v; else delete d[k]; }
+ const {error}=await sb.from('tax_settings').upsert({year:TX.year,data:d,updated_at:new Date().toISOString()}); if(error)return alert(error.message); renderTax(); }
 </script>
 </body>
 </html>
